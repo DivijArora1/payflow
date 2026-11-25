@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: payflow-postgres
+    environment:
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow
+      POSTGRES_DB: payflow
+    ports:
+      - "5435:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Any .sql file in this folder runs automatically the FIRST time the
+      # database volume is created. To re-run it: docker compose down -v
+      - ./migrations:/docker-entrypoint-initdb.d
+ 
+volumes:
+  pgdata:
