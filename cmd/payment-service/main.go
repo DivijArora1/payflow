@@ -41,7 +41,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 
-		status, code := "ok", http.StatusOK
+		status, code := "connected to the database successfully", http.StatusOK
 		if err := pool.Ping(ctx); err != nil {
 			status, code = "database unavailable", http.StatusServiceUnavailable
 		}

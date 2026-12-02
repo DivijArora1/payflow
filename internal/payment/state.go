@@ -23,7 +23,7 @@ var ErrInvalidTransition = errors.New("invalid payment status transition")
 
 // allowed is the single source of truth for legal transitions.
 var allowed = map[Status][]Status{
-	StatusCreated:           {StatusPending, StatusFailed},
+	StatusCreated:           {StatusPending, StatusFailed}, //created can change to pending or failed
 	StatusPending:           {StatusSuccess, StatusFailed},
 	StatusSuccess:           {StatusPartiallyRefunded, StatusRefunded},
 	StatusPartiallyRefunded: {StatusPartiallyRefunded, StatusRefunded}, // a second partial refund is legal
