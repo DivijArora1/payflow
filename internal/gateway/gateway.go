@@ -41,3 +41,5 @@ type Gateway interface {
 	CreateOrder(ctx context.Context, req CreateOrderRequest) (CreateOrderResponse, error)
 	Refund(ctx context.Context, req RefundRequest) (RefundResponse, error)
 }
+
+// context.Context carries request-level information such as cancellation, deadlines, and tracing values. It lets the gateway implementation stop or cancel work.
