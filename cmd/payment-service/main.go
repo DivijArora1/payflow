@@ -10,14 +10,21 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+
+	"payflow/internal/api"
+	"payflow/internal/gateway"
+	"payflow/internal/service"
+	"payflow/internal/store"
 )
 
 func main() {
+	// Load .env if it exists. Ignore the error: in Docker or production there
+	// may be no .env file, and real environment variables are used instead.
 	_ = godotenv.Load()
+
 	port := getEnv("PORT", "6060")
-	// port := getEnv("PORT", "6060")
 	dbURL := getEnv("DATABASE_URL",
-		"postgres://payflow:payflow@localhost:5432/payflow?sslmode=disable")
+		"postgres://payflow:payflow@localhost:5435/payflow?sslmode=disable")
 
 	// Connect to PostgreSQL and make sure it is reachable before starting.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -34,6 +41,13 @@ func main() {
 	}
 	log.Println("connected to database")
 
+	// Build the layers, from the bottom up:
+	//   database store + gateway  ->  service  ->  HTTP handlers
+	paymentStore := store.New(pool)
+	gw := gateway.NewMock() // swapped for the real Razorpay gateway in Week 4
+	log.Println("using mock gateway")
+	svc := service.New(paymentStore, gw)
+
 	// Routes. Method patterns like "GET /health" need Go 1.22 or newer.
 	mux := http.NewServeMux()
 
@@ -41,7 +55,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 
-		status, code := "connected to the database successfully", http.StatusOK
+		status, code := "ok", http.StatusOK
 		if err := pool.Ping(ctx); err != nil {
 			status, code = "database unavailable", http.StatusServiceUnavailable
 		}
@@ -51,8 +65,17 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
 	})
 
+	api.New(svc).Routes(mux) // POST /payments, GET /payments/{id}
+
+	// ReadHeaderTimeout stops a slow or broken client from holding a connection open forever.
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
 	log.Printf("payflow listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, mux))
+	log.Fatal(srv.ListenAndServe())
 }
 
 // getEnv returns the environment variable, or a default if it is not set.

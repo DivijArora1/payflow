@@ -79,3 +79,16 @@ func TestMockRefundRequiresOrderID(t *testing.T) {
 		t.Fatalf("expected ErrGateway, got %v", err)
 	}
 }
+
+// Two MockGateway instances (like two runs of the service) must not
+// produce the same order ID, or the database's UNIQUE rule would reject it.
+func TestMockIDsAreUniqueAcrossInstances(t *testing.T) {
+	req := CreateOrderRequest{Amount: 100, Currency: "INR", Receipt: "pay_1"}
+
+	a, _ := NewMock().CreateOrder(context.Background(), req)
+	b, _ := NewMock().CreateOrder(context.Background(), req)
+
+	if a.OrderID == b.OrderID {
+		t.Errorf("expected different IDs across instances, got %q twice", a.OrderID)
+	}
+}
