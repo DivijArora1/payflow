@@ -15,11 +15,17 @@ import (
 	"payflow/internal/store"
 )
 
-// Errors the HTTP layer will turn into status codes (Step 5).
+// Errors the HTTP layer will turn into status codes.
 var (
 	ErrInvalidInput  = errors.New("invalid input")  // -> 400
 	ErrGatewayFailed = errors.New("gateway failed") // -> 502
 	ErrNotFound      = store.ErrNotFound            // -> 404
+)
+
+// Event types the gateway can report to us.
+const (
+	EventPaymentCaptured = "payment.captured" // the customer paid
+	EventPaymentFailed   = "payment.failed"   // the payment did not go through
 )
 
 // Store is the list of database operations the service needs.
@@ -27,6 +33,7 @@ var (
 type Store interface {
 	InsertPayment(ctx context.Context, p *payment.Payment) error
 	GetPayment(ctx context.Context, id string) (*payment.Payment, error)
+	GetPaymentByGatewayOrderID(ctx context.Context, orderID string) (*payment.Payment, error)
 	UpdateStatus(ctx context.Context, u store.StatusUpdate) (*payment.Payment, error)
 }
 
@@ -79,7 +86,6 @@ func (s *Service) CreatePayment(ctx context.Context, in CreatePaymentInput) (*pa
 		Currency: p.Currency,
 		Receipt:  p.ID,
 	})
-	//above th gatedway was being mocked and sent usthe orderID back to the service. The service then updates the payment status to PENDING if the gateway call was successful, or to FAILED if it failed.
 
 	// From here on we record the outcome even if the caller has gone away.
 	saveCtx, cancel := detached(ctx)
@@ -114,6 +120,79 @@ func (s *Service) CreatePayment(ctx context.Context, in CreatePaymentInput) (*pa
 // GetPayment returns one payment, or ErrNotFound.
 func (s *Service) GetPayment(ctx context.Context, id string) (*payment.Payment, error) {
 	return s.store.GetPayment(ctx, id)
+}
+
+// GatewayEventInput is a payment result reported by the gateway (the webhook).
+type GatewayEventInput struct {
+	EventID        string // the gateway's unique ID for this event
+	Type           string // EventPaymentCaptured or EventPaymentFailed
+	GatewayOrderID string // which order the event is about
+}
+
+// HandleGatewayEvent applies a gateway result to the matching payment:
+// "captured" moves PENDING to SUCCESS, "failed" moves PENDING to FAILED.
+//
+// Gateways can deliver the same event more than once, so an event that
+// describes the state the payment is already in is accepted and ignored.
+func (s *Service) HandleGatewayEvent(ctx context.Context, in GatewayEventInput) (*payment.Payment, error) {
+	target, err := statusForEvent(in)
+	if err != nil {
+		return nil, err
+	}
+
+	// A webhook knows the gateway's order ID, not our payment ID.
+	p, err := s.store.GetPaymentByGatewayOrderID(ctx, in.GatewayOrderID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Already in the state this event describes: nothing to do.
+	if p.Status == target {
+		return p, nil
+	}
+
+	// Record the result even if the gateway hangs up on us.
+	saveCtx, cancel := detached(ctx)
+	defer cancel()
+
+	updated, err := s.store.UpdateStatus(saveCtx, store.StatusUpdate{
+		PaymentID:      p.ID,
+		To:             target,
+		Source:         payment.SourceWebhook,
+		GatewayEventID: in.EventID,
+	})
+	if err != nil {
+		// Two copies of the same event can arrive at the same moment. The loser
+		// is refused by the state machine, but the payment is already where the
+		// event wanted it, so that is not an error.
+		if errors.Is(err, payment.ErrInvalidTransition) {
+			current, getErr := s.store.GetPayment(saveCtx, p.ID)
+			if getErr == nil && current.Status == target {
+				return current, nil
+			}
+		}
+		return nil, err
+	}
+	return updated, nil
+}
+
+// statusForEvent checks a gateway event and returns the status it asks for.
+func statusForEvent(in GatewayEventInput) (payment.Status, error) {
+	if strings.TrimSpace(in.EventID) == "" {
+		return "", fmt.Errorf("%w: event_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(in.GatewayOrderID) == "" {
+		return "", fmt.Errorf("%w: gateway_order_id is required", ErrInvalidInput)
+	}
+
+	switch in.Type {
+	case EventPaymentCaptured:
+		return payment.StatusSuccess, nil
+	case EventPaymentFailed:
+		return payment.StatusFailed, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported event type %q", ErrInvalidInput, in.Type)
+	}
 }
 
 // validate checks the input before anything is saved.

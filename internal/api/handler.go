@@ -20,6 +20,7 @@ import (
 type PaymentService interface {
 	CreatePayment(ctx context.Context, in service.CreatePaymentInput) (*payment.Payment, error)
 	GetPayment(ctx context.Context, id string) (*payment.Payment, error)
+	HandleGatewayEvent(ctx context.Context, in service.GatewayEventInput) (*payment.Payment, error)
 }
 
 var _ PaymentService = (*service.Service)(nil)
@@ -38,6 +39,7 @@ func New(svc PaymentService) *Handler {
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /payments", h.createPayment)
 	mux.HandleFunc("GET /payments/{id}", h.getPayment)
+	mux.HandleFunc("POST /webhooks/gateway", h.gatewayWebhook)
 }
 
 // ---------- JSON shapes ----------
@@ -48,6 +50,14 @@ type createPaymentRequest struct {
 	Currency    string `json:"currency"`
 	ReferenceID string `json:"reference_id"`
 	CallbackURL string `json:"callback_url"`
+}
+
+// gatewayEventRequest is the (fake) webhook body. In Week 4 the real Razorpay
+// payload, which looks different, gets translated into this same shape.
+type gatewayEventRequest struct {
+	EventID        string `json:"event_id"`
+	Type           string `json:"type"`
+	GatewayOrderID string `json:"gateway_order_id"`
 }
 
 // paymentResponse is the JSON we send back.
@@ -83,15 +93,8 @@ func toResponse(p *payment.Payment) paymentResponse {
 
 // POST /payments
 func (h *Handler) createPayment(w http.ResponseWriter, r *http.Request) {
-	// Refuse absurdly large bodies, then read the JSON strictly:
-	// unknown fields (like a typo "ammount") are an error, not silently ignored.
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
 	var req createPaymentRequest
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
@@ -120,7 +123,47 @@ func (h *Handler) getPayment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toResponse(p))
 }
 
+// POST /webhooks/gateway
+//
+// WARNING: this version trusts every caller. Anyone who can reach this URL could
+// mark a payment as paid. Signature verification is added in Week 3; do not
+// expose this endpoint to the internet before then.
+func (h *Handler) gatewayWebhook(w http.ResponseWriter, r *http.Request) {
+	var req gatewayEventRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+
+	p, err := h.svc.HandleGatewayEvent(r.Context(), service.GatewayEventInput{
+		EventID:        strings.TrimSpace(req.EventID),
+		Type:           strings.TrimSpace(req.Type),
+		GatewayOrderID: strings.TrimSpace(req.GatewayOrderID),
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	// Any 2xx tells a gateway "received, stop retrying".
+	writeJSON(w, http.StatusOK, toResponse(p))
+}
+
 // ---------- helpers ----------
+
+// decodeJSON reads the request body into dst. It refuses huge bodies and
+// unknown fields (so a typo like "ammount" is an error, not silently ignored).
+// If it fails it writes a 400 response itself and returns false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	return true
+}
 
 // writeServiceError turns a service error into the right HTTP status code.
 func writeServiceError(w http.ResponseWriter, err error) {
@@ -129,6 +172,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, service.ErrNotFound):
 		writeError(w, http.StatusNotFound, "payment not found")
+	case errors.Is(err, payment.ErrInvalidTransition):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, service.ErrGatewayFailed):
 		log.Printf("gateway error: %v", err)
 		writeError(w, http.StatusBadGateway, "payment gateway unavailable")

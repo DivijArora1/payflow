@@ -44,6 +44,16 @@ func (f *fakeStore) GetPayment(_ context.Context, id string) (*payment.Payment, 
 	return &cp, nil
 }
 
+func (f *fakeStore) GetPaymentByGatewayOrderID(_ context.Context, orderID string) (*payment.Payment, error) {
+	for _, p := range f.payments {
+		if p.GatewayOrderID == orderID {
+			cp := *p
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
 func (f *fakeStore) UpdateStatus(_ context.Context, u store.StatusUpdate) (*payment.Payment, error) {
 	p, ok := f.payments[u.PaymentID]
 	if !ok {
@@ -90,7 +100,7 @@ func validInput() CreatePaymentInput {
 	}
 }
 
-// ---------- tests ----------
+// ---------- CreatePayment / GetPayment ----------
 
 func TestCreatePaymentHappyPath(t *testing.T) {
 	fs, gw := newFakeStore(), &spyGateway{}
@@ -230,5 +240,141 @@ func TestGetPayment(t *testing.T) {
 	_, err = svc.GetPayment(ctx, "pay_does_not_exist")
 	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+// ---------- HandleGatewayEvent (the webhook) ----------
+
+// newPendingPayment creates a payment and returns it in PENDING,
+// with the spy gateway's order ID "order_spy_1".
+func newPendingPayment(t *testing.T) (*Service, *fakeStore, *payment.Payment) {
+	t.Helper()
+	fs := newFakeStore()
+	svc := New(fs, &spyGateway{})
+
+	p, err := svc.CreatePayment(context.Background(), validInput())
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	return svc, fs, p
+}
+
+func TestHandleGatewayEventCapturedMovesToSuccess(t *testing.T) {
+	svc, fs, p := newPendingPayment(t)
+
+	got, err := svc.HandleGatewayEvent(context.Background(), GatewayEventInput{
+		EventID:        "evt_1",
+		Type:           EventPaymentCaptured,
+		GatewayOrderID: p.GatewayOrderID,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.ID != p.ID || got.Status != payment.StatusSuccess {
+		t.Errorf("unexpected payment: %+v", got)
+	}
+
+	// Two updates in total: CREATED -> PENDING, then PENDING -> SUCCESS from the webhook.
+	if len(fs.updates) != 2 {
+		t.Fatalf("expected 2 status updates, got %d", len(fs.updates))
+	}
+	last := fs.updates[1]
+	if last.To != payment.StatusSuccess || last.Source != payment.SourceWebhook || last.GatewayEventID != "evt_1" {
+		t.Errorf("unexpected webhook update: %+v", last)
+	}
+}
+
+func TestHandleGatewayEventFailedMovesToFailed(t *testing.T) {
+	svc, _, p := newPendingPayment(t)
+
+	got, err := svc.HandleGatewayEvent(context.Background(), GatewayEventInput{
+		EventID:        "evt_2",
+		Type:           EventPaymentFailed,
+		GatewayOrderID: p.GatewayOrderID,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != payment.StatusFailed {
+		t.Errorf("expected FAILED, got %s", got.Status)
+	}
+}
+
+func TestHandleGatewayEventRepeatedIsHarmless(t *testing.T) {
+	svc, fs, p := newPendingPayment(t)
+	in := GatewayEventInput{EventID: "evt_1", Type: EventPaymentCaptured, GatewayOrderID: p.GatewayOrderID}
+
+	if _, err := svc.HandleGatewayEvent(context.Background(), in); err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	got, err := svc.HandleGatewayEvent(context.Background(), in)
+	if err != nil {
+		t.Fatalf("second delivery should be accepted, got %v", err)
+	}
+	if got.Status != payment.StatusSuccess {
+		t.Errorf("expected SUCCESS, got %s", got.Status)
+	}
+	if len(fs.updates) != 2 {
+		t.Errorf("the repeat must not add a status change, got %d updates", len(fs.updates))
+	}
+}
+
+func TestHandleGatewayEventRejectsBadInput(t *testing.T) {
+	tests := []struct {
+		name string
+		in   GatewayEventInput
+	}{
+		{"missing event id", GatewayEventInput{Type: EventPaymentCaptured, GatewayOrderID: "order_spy_1"}},
+		{"missing order id", GatewayEventInput{EventID: "evt_1", Type: EventPaymentCaptured}},
+		{"unsupported type", GatewayEventInput{EventID: "evt_1", Type: "payment.exploded", GatewayOrderID: "order_spy_1"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, fs, _ := newPendingPayment(t)
+
+			_, err := svc.HandleGatewayEvent(context.Background(), tt.in)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput, got %v", err)
+			}
+			if len(fs.updates) != 1 { // only the CREATED -> PENDING from setup
+				t.Errorf("payment must not change, got %d updates", len(fs.updates))
+			}
+		})
+	}
+}
+
+func TestHandleGatewayEventUnknownOrder(t *testing.T) {
+	svc, _, _ := newPendingPayment(t)
+
+	_, err := svc.HandleGatewayEvent(context.Background(), GatewayEventInput{
+		EventID: "evt_1", Type: EventPaymentCaptured, GatewayOrderID: "order_nobody_has_this",
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestHandleGatewayEventContradictingResultIsRefused(t *testing.T) {
+	svc, _, p := newPendingPayment(t)
+	ctx := context.Background()
+
+	if _, err := svc.HandleGatewayEvent(ctx, GatewayEventInput{
+		EventID: "evt_1", Type: EventPaymentCaptured, GatewayOrderID: p.GatewayOrderID,
+	}); err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+
+	// A later "failed" event for a payment that already SUCCEEDED must not flip it.
+	_, err := svc.HandleGatewayEvent(ctx, GatewayEventInput{
+		EventID: "evt_2", Type: EventPaymentFailed, GatewayOrderID: p.GatewayOrderID,
+	})
+	if !errors.Is(err, payment.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition, got %v", err)
+	}
+
+	got, _ := svc.GetPayment(ctx, p.ID)
+	if got.Status != payment.StatusSuccess {
+		t.Errorf("payment should still be SUCCESS, got %s", got.Status)
 	}
 }

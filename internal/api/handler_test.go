@@ -23,8 +23,14 @@ type fakeService struct {
 	createIn     service.CreatePaymentInput
 	createResult *payment.Payment
 	createErr    error
-	getResult    *payment.Payment
-	getErr       error
+
+	getResult *payment.Payment
+	getErr    error
+
+	eventCalls  int
+	eventIn     service.GatewayEventInput
+	eventResult *payment.Payment
+	eventErr    error
 }
 
 func (f *fakeService) CreatePayment(_ context.Context, in service.CreatePaymentInput) (*payment.Payment, error) {
@@ -35,6 +41,12 @@ func (f *fakeService) CreatePayment(_ context.Context, in service.CreatePaymentI
 
 func (f *fakeService) GetPayment(_ context.Context, _ string) (*payment.Payment, error) {
 	return f.getResult, f.getErr
+}
+
+func (f *fakeService) HandleGatewayEvent(_ context.Context, in service.GatewayEventInput) (*payment.Payment, error) {
+	f.eventCalls++
+	f.eventIn = in
+	return f.eventResult, f.eventErr
 }
 
 func newMux(svc PaymentService) *http.ServeMux {
@@ -213,5 +225,83 @@ func TestGetPaymentNotFound(t *testing.T) {
 	}
 	if msg := decode(t, rec)["error"]; msg != "payment not found" {
 		t.Errorf("unexpected message: %v", msg)
+	}
+}
+
+// ---------- POST /webhooks/gateway ----------
+
+func TestGatewayWebhookSuccess(t *testing.T) {
+	done := samplePayment()
+	done.Status = payment.StatusSuccess
+	fake := &fakeService{eventResult: done}
+	mux := newMux(fake)
+
+	rec := do(mux, "POST", "/webhooks/gateway",
+		`{"event_id":" evt_1 ","type":"payment.captured","gateway_order_id":"order_1"}`)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if body["id"] != "pay_abc123" || body["status"] != "SUCCESS" {
+		t.Errorf("unexpected body: %v", body)
+	}
+
+	want := service.GatewayEventInput{EventID: "evt_1", Type: "payment.captured", GatewayOrderID: "order_1"}
+	if fake.eventIn != want {
+		t.Errorf("service got %+v, want %+v", fake.eventIn, want)
+	}
+}
+
+func TestGatewayWebhookRejectsBadBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"empty body", ``},
+		{"not JSON", `{bad`},
+		{"unknown field", `{"event_id":"e","type":"payment.captured","gateway_order_id":"o","extra":1}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeService{}
+			rec := do(newMux(fake), "POST", "/webhooks/gateway", tt.body)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if fake.eventCalls != 0 {
+				t.Errorf("service must not be called for a bad body")
+			}
+		})
+	}
+}
+
+func TestGatewayWebhookMapsServiceErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+	}{
+		{"invalid input", fmt.Errorf("%w: unsupported event type", service.ErrInvalidInput), http.StatusBadRequest},
+		{"unknown order", service.ErrNotFound, http.StatusNotFound},
+		{"contradicting result", fmt.Errorf("%w: SUCCESS -> FAILED", payment.ErrInvalidTransition), http.StatusConflict},
+		{"unexpected error", errors.New("db exploded"), http.StatusInternalServerError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeService{eventErr: tt.err}
+			rec := do(newMux(fake), "POST", "/webhooks/gateway",
+				`{"event_id":"e","type":"payment.captured","gateway_order_id":"o"}`)
+
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("expected %d, got %d: %s", tt.wantStatus, rec.Code, rec.Body.String())
+			}
+			if msg, _ := decode(t, rec)["error"].(string); strings.Contains(msg, "db exploded") {
+				t.Errorf("internal details leaked: %q", msg)
+			}
+		})
 	}
 }

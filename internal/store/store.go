@@ -196,3 +196,16 @@ func (s *Store) ListEvents(ctx context.Context, paymentID string) ([]payment.Eve
 	}
 	return events, nil
 }
+
+// GetPaymentByGatewayOrderID finds the payment that owns a gateway order.
+// A webhook identifies a payment only by the gateway's order ID, not by our ID.
+func (s *Store) GetPaymentByGatewayOrderID(ctx context.Context, orderID string) (*payment.Payment, error) {
+	p, err := scanPayment(s.pool.QueryRow(ctx, selectPayment+` WHERE gateway_order_id = $1`, orderID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get payment by order: %w", err)
+	}
+	return p, nil
+}
